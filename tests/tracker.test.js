@@ -3437,6 +3437,34 @@ describe('Background Tab & Workspace Continuity', () => {
       stopBackgroundTrackProcessor();
     }
   });
+
+  test('evaluateCameraHealth tolerates 1 Hz worker fallback up to 4000ms when visible Wayland window is occluded', () => {
+    resetAppState();
+    const prevHidden = document.hidden;
+    try {
+      document.hidden = false;
+      state.camera.isDetecting = true;
+      state.camera.stream = { active: true };
+      state.camera.videoTrack = { readyState: 'live' };
+      state.camera.lastFrameMonotonic = 10000;
+      state.camera.lastFrameTime = 10000;
+
+      // Without worker fallback, 3200ms > 2500ms stalls
+      state.camera._msSinceLastFrame = 2200;
+      state.camera._workerFallbackActive = false;
+      const normalHealth = evaluateCameraHealth(13200, true, 1000);
+      assert.equal(normalHealth.isStalled, true);
+
+      // When worker fallback is active (rAF starved on occluded Wayland window), 3200ms <= 4000ms stays healthy
+      state.camera._msSinceLastFrame = 2200;
+      state.camera._workerFallbackActive = true;
+      const occludedHealth = evaluateCameraHealth(13200, true, 1000);
+      assert.equal(occludedHealth.isStalled, false);
+    } finally {
+      state.camera._workerFallbackActive = false;
+      document.hidden = prevHidden;
+    }
+  });
 });
 
 

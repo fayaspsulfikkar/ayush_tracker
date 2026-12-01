@@ -263,6 +263,7 @@ const state = {
     _lastTickFrameSeq: 0,      // frameSeq observed on last worker tick
     _msSinceLastFrame: 0,      // monotonic elapsed ms since last successful frame
     _suspensionDetected: false, // set if inter-frame camera blackout exceeded lidGapMs
+    _workerFallbackActive: false, // true when hidden or Wayland/occlusion starves rAF
   },
 
   // ── Calibration (Step 2) ──
@@ -1569,6 +1570,7 @@ function stopCamera() {
   state.camera._bgGrabInFlight = false;
   state.camera._bgGrabStartedMono = 0;
   state.camera._lastDetectMono = null;
+  state.camera._workerFallbackActive = false;
 
   if (DOM.cameraPreview) DOM.cameraPreview.srcObject = null;
   if (DOM.cameraIndicator) {
@@ -1801,9 +1803,10 @@ function smoothHeadPose(reading) {
   const buf = state.headPose.buffer;
   buf.push(reading);
 
-  // At 1 Hz in background tabs, cap smoothing to 2 frames so brief turns recover within ~1-2s
+  // At 1 Hz in background/occluded tabs, cap smoothing to 2 frames so brief turns recover within ~1-2s
   const isHidden = typeof document !== 'undefined' && Boolean(document.hidden);
-  const maxSamples = isHidden
+  const isSlowCadence = isHidden || Boolean(state.camera && state.camera._workerFallbackActive);
+  const maxSamples = isSlowCadence
     ? Math.min(state.headPose.bufferSize, 2)
     : state.headPose.bufferSize;
 
@@ -2736,10 +2739,19 @@ function startWorker() {
       // Unify worker tick monotonic timestamp onto main thread performance.now() origin
       // so pauses triggered by main-thread events share one monotonic timeline.
       const mainMono = getMonotonicNow();
-      // Keep CV inference alive at 1 Hz when tab is hidden (rAF is suspended in background tabs)
+      const hasDoc = typeof document !== 'undefined';
+      const isHidden = hasDoc && Boolean(document.hidden);
+      const msSinceAttempt = typeof state.camera.lastAttemptMonotonic === 'number'
+        ? (mainMono - state.camera.lastAttemptMonotonic)
+        : Infinity;
+      // Keep CV inference alive at 1 Hz when hidden OR when Wayland/occlusion starves rAF while visible
+      const isRafStarved = !isHidden && msSinceAttempt >= 500;
+      const needsWorkerDetection = isHidden || isRafStarved;
+      state.camera._workerFallbackActive = needsWorkerDetection;
+
       if (
-        typeof document !== 'undefined' &&
-        document.hidden &&
+        hasDoc &&
+        needsWorkerDetection &&
         state.camera.isDetecting &&
         state.camera.stream &&
         state.camera.faceLandmarker
@@ -2747,6 +2759,14 @@ function startWorker() {
         const bgCanvas = consumeBackgroundFrameSource(mainMono);
         if (bgCanvas) {
           runDetection(e.data.timestamp, mainMono, bgCanvas);
+        } else if (
+          !isHidden &&
+          typeof DOM !== 'undefined' &&
+          DOM.cameraPreview &&
+          DOM.cameraPreview.readyState >= 2 &&
+          !DOM.cameraPreview.paused
+        ) {
+          runDetection(e.data.timestamp, mainMono);
         } else {
           const trackReady = state.camera.videoTrack && state.camera.videoTrack.readyState === 'live';
           // Recover automatically if a previous grabFrame() call hung on a suspended surface
@@ -2857,7 +2877,7 @@ function evaluateCameraHealth(now, hasMonotonic, monotonicDelta) {
 
   const msSinceFrame = cam._msSinceLastFrame || 0;
   const isHidden = typeof document !== 'undefined' && Boolean(document.hidden);
-  const effectiveStallThresholdMs = isHidden
+  const effectiveStallThresholdMs = (isHidden || cam._workerFallbackActive)
     ? Math.max(CONFIG.stallThresholdMs, 4000)
     : CONFIG.stallThresholdMs;
   const isStalled = msSinceFrame > effectiveStallThresholdMs;
