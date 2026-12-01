@@ -241,7 +241,12 @@ const state = {
     stream: null,              // MediaStream from getUserMedia
     videoTrack: null,          // the video track (for detecting camera loss)
     imageCapture: null,        // ImageCapture instance for background frame grabs
+    _bgReader: null,           // MediaStreamTrackProcessor reader for background VideoFrames
+    _bgLatestFrame: null,      // Most recent VideoFrame from MediaStreamTrackProcessor
+    _bgLatestFrameMono: 0,     // Monotonic timestamp when _bgLatestFrame arrived
+    _bgCanvas: null,           // Reused OffscreenCanvas for synchronous background detection
     _bgGrabInFlight: false,    // prevents overlapping async grabFrame calls
+    _bgGrabStartedMono: 0,     // Monotonic guard to recover from hung grabFrame promises
     _lastDetectMono: null,     // monotonic timestamp guard for MediaPipe detectForVideo
     faceLandmarker: null,      // MediaPipe FaceLandmarker instance
     isDetecting: false,        // is the detection loop running?
@@ -1406,6 +1411,86 @@ function triggerNudge(type) {
 // 14. CAMERA — Start / Stop
 // ═══════════════════════════════════════════════
 
+function stopBackgroundTrackProcessor() {
+  if (state.camera._bgReader) {
+    try {
+      const cancelRes = state.camera._bgReader.cancel();
+      if (cancelRes && typeof cancelRes.catch === 'function') cancelRes.catch(() => {});
+    } catch (_) { }
+    state.camera._bgReader = null;
+  }
+  if (state.camera._bgLatestFrame) {
+    try {
+      if (typeof state.camera._bgLatestFrame.close === 'function') {
+        state.camera._bgLatestFrame.close();
+      }
+    } catch (_) { }
+    state.camera._bgLatestFrame = null;
+  }
+  state.camera._bgLatestFrameMono = 0;
+  state.camera._bgCanvas = null;
+}
+
+function startBackgroundTrackProcessor(videoTrack) {
+  stopBackgroundTrackProcessor();
+  if (!videoTrack || typeof MediaStreamTrackProcessor !== 'function') return;
+  try {
+    const processor = new MediaStreamTrackProcessor({ track: videoTrack });
+    const reader = processor.readable.getReader();
+    state.camera._bgReader = reader;
+
+    (async () => {
+      while (state.camera._bgReader === reader) {
+        const { value: frame, done } = await reader.read();
+        if (done || !frame) break;
+        if (state.camera._bgReader !== reader) {
+          if (typeof frame.close === 'function') frame.close();
+          break;
+        }
+        const prev = state.camera._bgLatestFrame;
+        state.camera._bgLatestFrame = frame;
+        state.camera._bgLatestFrameMono = getMonotonicNow();
+        if (prev && typeof prev.close === 'function') {
+          try { prev.close(); } catch (_) { }
+        }
+      }
+    })().catch(() => {
+      if (state.camera._bgReader === reader) {
+        state.camera._bgReader = null;
+      }
+    });
+  } catch (_) {
+    state.camera._bgReader = null;
+  }
+}
+
+function consumeBackgroundFrameSource(nowMono = getMonotonicNow(), maxAgeMs = 4000) {
+  const frame = state.camera._bgLatestFrame;
+  if (!frame) return null;
+  const age = nowMono - (state.camera._bgLatestFrameMono || 0);
+  if (age > maxAgeMs) return null;
+
+  const w = frame.displayWidth || frame.codedWidth || 0;
+  const h = frame.displayHeight || frame.codedHeight || 0;
+  if (w <= 0 || h <= 0) return null;
+
+  try {
+    if (typeof OffscreenCanvas === 'function') {
+      if (!state.camera._bgCanvas || state.camera._bgCanvas.width !== w || state.camera._bgCanvas.height !== h) {
+        state.camera._bgCanvas = new OffscreenCanvas(w, h);
+      }
+      const ctx = state.camera._bgCanvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(frame, 0, 0, w, h);
+        return state.camera._bgCanvas;
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Request camera access and start the video stream.
  * We ask for a small resolution (480p) to keep CPU low.
@@ -1430,7 +1515,9 @@ async function startCamera() {
       ? new ImageCapture(state.camera.videoTrack)
       : null;
     state.camera._bgGrabInFlight = false;
+    state.camera._bgGrabStartedMono = 0;
     state.camera._lastDetectMono = null;
+    startBackgroundTrackProcessor(state.camera.videoTrack);
 
     // Show video in the preview element (even if container is hidden)
     DOM.cameraPreview.srcObject = stream;
@@ -1477,8 +1564,10 @@ function stopCamera() {
     state.camera.stream = null;
     state.camera.videoTrack = null;
   }
+  stopBackgroundTrackProcessor();
   state.camera.imageCapture = null;
   state.camera._bgGrabInFlight = false;
+  state.camera._bgGrabStartedMono = 0;
   state.camera._lastDetectMono = null;
 
   if (DOM.cameraPreview) DOM.cameraPreview.srcObject = null;
@@ -2655,33 +2744,46 @@ function startWorker() {
         state.camera.stream &&
         state.camera.faceLandmarker
       ) {
-        const trackReady = state.camera.videoTrack && state.camera.videoTrack.readyState === 'live';
-        if (state.camera.imageCapture && trackReady) {
-          if (!state.camera._bgGrabInFlight) {
-            state.camera._bgGrabInFlight = true;
-            state.camera.imageCapture.grabFrame()
-              .then((bitmap) => {
-                try {
-                  if (state.camera.isDetecting) {
-                    runDetection(Date.now(), getMonotonicNow(), bitmap);
-                  }
-                } finally {
-                  if (bitmap && typeof bitmap.close === 'function') {
-                    bitmap.close();
-                  }
-                }
-              })
-              .catch(() => {
-                if (state.camera.isDetecting) {
-                  runDetection(e.data.timestamp, mainMono);
-                }
-              })
-              .finally(() => {
-                state.camera._bgGrabInFlight = false;
-              });
-          }
+        const bgCanvas = consumeBackgroundFrameSource(mainMono);
+        if (bgCanvas) {
+          runDetection(e.data.timestamp, mainMono, bgCanvas);
         } else {
-          runDetection(e.data.timestamp, mainMono);
+          const trackReady = state.camera.videoTrack && state.camera.videoTrack.readyState === 'live';
+          // Recover automatically if a previous grabFrame() call hung on a suspended surface
+          if (state.camera._bgGrabInFlight && (mainMono - (state.camera._bgGrabStartedMono || 0)) > 1500) {
+            state.camera._bgGrabInFlight = false;
+          }
+          if (state.camera.imageCapture && trackReady) {
+            if (!state.camera._bgGrabInFlight) {
+              state.camera._bgGrabInFlight = true;
+              state.camera._bgGrabStartedMono = mainMono;
+              const grabStartedMono = mainMono;
+              state.camera.imageCapture.grabFrame()
+                .then((bitmap) => {
+                  try {
+                    if (state.camera.isDetecting && state.camera._bgGrabStartedMono === grabStartedMono) {
+                      runDetection(Date.now(), getMonotonicNow(), bitmap);
+                    }
+                  } finally {
+                    if (bitmap && typeof bitmap.close === 'function') {
+                      bitmap.close();
+                    }
+                  }
+                })
+                .catch(() => {
+                  if (state.camera.isDetecting && state.camera._bgGrabStartedMono === grabStartedMono) {
+                    runDetection(e.data.timestamp, mainMono);
+                  }
+                })
+                .finally(() => {
+                  if (state.camera._bgGrabStartedMono === grabStartedMono) {
+                    state.camera._bgGrabInFlight = false;
+                  }
+                });
+            }
+          } else {
+            runDetection(e.data.timestamp, mainMono);
+          }
         }
       }
       handleTick({
@@ -6007,6 +6109,8 @@ if (typeof module !== 'undefined' && module.exports) {
     recoverUnfinishedSessions,
     loadTodayState,
     saveTodayToLocalStorage,
+    consumeBackgroundFrameSource,
+    stopBackgroundTrackProcessor,
     updatePipeline,
     DB,
     init,

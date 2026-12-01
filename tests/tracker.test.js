@@ -92,6 +92,8 @@ const {
   recoverUnfinishedSessions,
   loadTodayState,
   saveTodayToLocalStorage,
+  consumeBackgroundFrameSource,
+  stopBackgroundTrackProcessor,
   updatePipeline,
   DB,
 } = require('../app.js');
@@ -3383,6 +3385,56 @@ describe('Background Tab & Workspace Continuity', () => {
       state.camera._lastTickFrameSeq = prevTickSeq;
       state.camera._msSinceLastFrame = prevMsSince;
       state.lastTickTimestamp = prevLastTick;
+    }
+  });
+
+  test('consumeBackgroundFrameSource draws fresh VideoFrame to OffscreenCanvas and stopBackgroundTrackProcessor cleans up', () => {
+    const prevOffscreen = globalThis.OffscreenCanvas;
+    let closedCount = 0;
+    let drawnFrame = null;
+
+    class MockOffscreenCanvas {
+      constructor(w, h) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext(type) {
+        if (type !== '2d') return null;
+        return {
+          drawImage(f) {
+            drawnFrame = f;
+          }
+        };
+      }
+    }
+
+    try {
+      globalThis.OffscreenCanvas = MockOffscreenCanvas;
+      const fakeFrame = {
+        displayWidth: 640,
+        displayHeight: 480,
+        close() { closedCount++; }
+      };
+      state.camera._bgLatestFrame = fakeFrame;
+      state.camera._bgLatestFrameMono = 5000;
+
+      // Fresh frame within 4000ms -> returns OffscreenCanvas
+      const canvas = consumeBackgroundFrameSource(6200, 4000);
+      assert.ok(canvas instanceof MockOffscreenCanvas);
+      assert.equal(canvas.width, 640);
+      assert.equal(canvas.height, 480);
+      assert.equal(drawnFrame, fakeFrame);
+
+      // Stale frame (> 4000ms) -> returns null so stall detector still triggers on dead camera
+      assert.equal(consumeBackgroundFrameSource(9500, 4000), null);
+
+      // Teardown closes buffered VideoFrame
+      stopBackgroundTrackProcessor();
+      assert.equal(closedCount, 1);
+      assert.equal(state.camera._bgLatestFrame, null);
+    } finally {
+      globalThis.OffscreenCanvas = prevOffscreen;
+      stopBackgroundTrackProcessor();
     }
   });
 });
